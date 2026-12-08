@@ -11,8 +11,18 @@ from scipy.integrate import solve_ivp
 
 class SerToFormateMmModel:
 
-    def __init__(self, mito_pool, experiment_runtime_in_sec, experiment_timesteps):
+    def __init__(self, mito_pool, experiment_runtime_in_sec, experiment_timesteps, cyto_pool=None):
+        """
+        mito_pool: concentrations in the mitochondrial matrix (µM).
+        cyto_pool: optional concentrations on the other side of the membrane (µM).
+                   Leave it out (None) to run the original single-pool model.
+        """
         self.mito_pool = mito_pool
+        self.pools = {MITO: mito_pool}
+        if cyto_pool is not None:
+            self.pools[CYTO] = cyto_pool
+        # Keep COMPARTMENTS' order so the solver vector layout is fixed.
+        self.compartments = tuple(c for c in COMPARTMENTS if c in self.pools)
         self.experiment_runtime_in_sec = experiment_runtime_in_sec
         self.experiment_timesteps = experiment_timesteps
         self.gcs = GlycineCleavageSystem()
@@ -52,6 +62,85 @@ class SerToFormateMmModel:
             for compound, concentration in zip(compounds, y)
         }
 
+    def pools_to_vector(self, pools):
+        """
+        Flatten {compartment: {compound: µM}} into one solver vector:
+        every STATE_COMPOUND for the first compartment, then the next, and so on.
+        With one compartment this is exactly state_to_vector().
+        """
+
+        vector = []
+        for compartment in self.compartments:
+            vector.extend(self.state_to_vector(pools[compartment]))
+        return vector
+
+    def vector_to_pools(self, y):
+        """
+        Inverse of pools_to_vector().
+        """
+
+        n = len(self.get_state_compounds())
+        return {
+            compartment: self.vector_to_state(y[i * n:(i + 1) * n])
+            for i, compartment in enumerate(self.compartments)
+        }
+
+    def transport_rate(self, transporter, pools):
+        """
+        Net flux of one compound across the membrane, µM/h per volume of the
+        `inside` compartment.  Positive means outside -> inside.
+
+        Symmetric facilitated carrier (same Km on both sides):
+            J = Vmax * ( S_out/(Km + S_out) - S_in/(Km + S_in) )
+        so the flux stops when both sides are at the same concentration.
+        """
+
+        compound = transporter['compound']
+        s_out = max(pools[transporter['outside']][compound], 0.0)
+        s_in = max(pools[transporter['inside']][compound], 0.0)
+        km = transporter['km']
+        return transporter['vmax'] * (s_out / (km + s_out) - s_in / (km + s_in))
+
+    def calculate_transport_rates(self, pools):
+        """
+        Flux for every transporter whose two compartments are both in this run.
+        Keys look like 'transport_SER_cyto_to_mito'.
+        """
+
+        rates = {}
+        for transporter in TRANSPORTERS:
+            if transporter['outside'] in pools and transporter['inside'] in pools:
+                key = f"transport_{transporter['compound']}_{transporter['outside']}_to_{transporter['inside']}"
+                rates[key] = (transporter, self.transport_rate(transporter, pools))
+        return rates
+
+    def calculate_pool_derivatives(self, pools):
+        """
+        d[compound]/dt for every compartment, from one instantaneous state.
+
+        Reactions run in REACTIVE_COMPARTMENTS only.  Transport removes a compound
+        from one side and adds it to the other, scaled by the volume ratio so the
+        total amount (concentration x volume) is conserved.
+        """
+
+        derivatives = {}
+        for compartment in self.compartments:
+            state = pools[compartment]
+            if compartment in REACTIVE_COMPARTMENTS:
+                rates = self.calculate_all_rates(state)
+                derivatives[compartment] = self.calculate_derivatives(state, rates)
+            else:
+                derivatives[compartment] = {compound: 0.0 for compound in state}
+
+        for transporter, flux in self.calculate_transport_rates(pools).values():
+            compound = transporter['compound']
+            inside = transporter['inside']
+            outside = transporter['outside']
+            derivatives[inside][compound] += flux
+            derivatives[outside][compound] -= flux * COMPARTMENT_VOLUMES[inside] / COMPARTMENT_VOLUMES[outside]
+
+        return derivatives
+
     def ode_system(self, _t, y):
         """
         ODE system passed to scipy.integrate.solve_ivp.
@@ -68,21 +157,11 @@ class SerToFormateMmModel:
         so t is expressed in hours.
         """
 
-        state = self.vector_to_state(y)
+        pools = self.vector_to_pools(y)
 
-        rates = self.calculate_all_rates(state)
+        derivatives = self.calculate_pool_derivatives(pools)
 
-        derivatives = self.calculate_derivatives(
-            state,
-            rates
-        )
-
-        compounds = self.get_state_compounds()
-
-        return [
-            derivatives[compound]
-            for compound in compounds
-        ]
+        return self.pools_to_vector(derivatives)
 
 
     def km_ser_app_from_thf(self, thf):
@@ -892,7 +971,7 @@ class SerToFormateMmModel:
         # Initial solver state
         # --------------------------------------------------------------
 
-        y0 = self.state_to_vector(pool)
+        y0 = self.pools_to_vector(self.pools)
 
         # --------------------------------------------------------------
         # Reporting times
@@ -935,17 +1014,17 @@ class SerToFormateMmModel:
                 f'ODE solver failed: {solution.message}'
             )
 
-        compounds = self.get_state_compounds()
-
         # --------------------------------------------------------------
         # Report each requested time point
+        #
+        # Matrix compounds keep their plain names (SER, GLY, ...) so the
+        # single-pool report is unchanged.  Other compartments are prefixed,
+        # e.g. 'cyto:SER'.
         # --------------------------------------------------------------
 
         for index, time_hr in enumerate(solution.t):
-            state = {
-                compound: solution.y[i, index]
-                for i, compound in enumerate(compounds)
-            }
+            pools = self.vector_to_pools(solution.y[:, index])
+            state = pools[MITO]
 
             rates = self.calculate_all_rates(state)
 
@@ -955,6 +1034,12 @@ class SerToFormateMmModel:
                 'time_hr': time_hr,
                 'time_sec': time_hr * 3600.0
             }
+            for compartment in self.compartments:
+                if compartment != MITO:
+                    for compound, value in pools[compartment].items():
+                        report_data[f'{compartment}:{compound}'] = value
+            for key, (_transporter, flux) in self.calculate_transport_rates(pools).items():
+                report_data[key] = flux
 
             report.add_step(
                 index,
@@ -965,12 +1050,10 @@ class SerToFormateMmModel:
         # Final state
         # --------------------------------------------------------------
 
-        final_state = {
-            compound: solution.y[i, -1]
-            for i, compound in enumerate(compounds)
-        }
-
-        self.mito_pool.update(final_state)
+        final_pools = self.vector_to_pools(solution.y[:, -1])
+        for compartment in self.compartments:
+            self.pools[compartment].update(final_pools[compartment])
+        final_state = final_pools[MITO]
 
         print('Final concentrations after the experiment:')
         pprint(final_state)

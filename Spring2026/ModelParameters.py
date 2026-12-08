@@ -169,3 +169,45 @@ MITO_POOL = {
     NADH: 0.0 #Find ration in literature
 }
 
+
+
+#-------------Compartments (multiple pools)------------------------------------------------------------------------------------------------------------------------------
+# One pool of concentrations per side of a membrane.  Each compartment has its own copy of
+# every STATE_COMPOUND.  Reactions run only in compartments listed in REACTIVE_COMPARTMENTS;
+# transporters move compounds across the membrane between two compartments.
+#
+# Every value below marked PROPOSED is a placeholder chosen so the code runs.  It becomes
+# CONFIRMED when someone finds a literature value, cites it here, and changes the tag.
+MITO = 'mito'   # mitochondrial matrix (inside the inner membrane)
+CYTO = 'cyto'   # cytosol (outside the outer membrane; the intermembrane space is treated as cytosol)
+
+COMPARTMENTS = (MITO, CYTO)        # Order fixes the layout of the solver vector.
+REACTIVE_COMPARTMENTS = (MITO,)    # Only the mitochondrial pathway is modeled so far.
+
+# Relative volumes.  Only the ratio matters: moving 1 µM out of the matrix raises the cytosol
+# by V_mito / V_cyto µM.
+COMPARTMENT_VOLUMES = {
+    MITO: 1.0,    # PROPOSED
+    CYTO: 10.0,   # PROPOSED: matrix is a small fraction of cell volume; find a value for the cell line used
+}
+
+# Starting cytosol concentrations (µM).  Compounds not listed start at 0.
+CYTO_POOL = {compound: 0.0 for compound in STATE_COMPOUNDS}
+CYTO_POOL.update({
+    SER: INITIAL_SER_CONCENTRATION,  # PROPOSED: same as matrix
+    GLY: 1858,                       # PROPOSED: same as matrix
+    H2O: 40000,                      # PROPOSED
+})
+
+# Transporters across the inner mitochondrial membrane.
+# Each is a symmetric facilitated carrier (same Km on both sides):
+#     J = Vmax * ( S_out/(Km + S_out) - S_in/(Km + S_in) )     µM/h, per matrix volume
+# J > 0 moves the compound from `outside` into `inside`.  Set vmax to 0 to switch one off.
+TRANSPORTERS = (
+    # SER into the matrix (SFXN1 is the reported serine carrier)
+    {'compound': SER,     'outside': CYTO, 'inside': MITO, 'vmax': 1000.0, 'km': 300.0},  # PROPOSED both
+    # GLY across the inner membrane
+    {'compound': GLY,     'outside': CYTO, 'inside': MITO, 'vmax': 1000.0, 'km': 300.0},  # PROPOSED both
+    # Formate leaves the matrix for cytosolic 1C metabolism
+    {'compound': FORMATE, 'outside': CYTO, 'inside': MITO, 'vmax': 1000.0, 'km': 100.0},  # PROPOSED both
+)

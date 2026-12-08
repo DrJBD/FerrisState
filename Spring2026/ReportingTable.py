@@ -83,7 +83,7 @@ class ReportingTable:
             ax.grid(True, linestyle="--", alpha=0.5)
             plt.tight_layout()
             # Sanitize filename
-            safe_name = col.replace("/", "_").replace("+", "plus").replace(" ", "_")
+            safe_name = col.replace("/", "_").replace("+", "plus").replace(" ", "_").replace(":", "_")
             fig.savefig(os.path.join(output_dir, f"{safe_name}.png"), dpi=150)
             plt.close(fig)
             print(f"Saved plot for: {col}")
